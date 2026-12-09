@@ -14,6 +14,7 @@ import signal
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta
+from PyViCare.PyViCareUtils import PyViCareNotSupportedFeatureError
 
 # Import MQTT client
 try:
@@ -733,8 +734,8 @@ class VitoconnectDaemon:
                     return
 
             # DHW Commands (simple topics like dhw/target_temperature or dhw/temperature or dhw/one_time_charge)
-            if not sub.startswith("features/") and "dhw" in sub and ("target_temperature" in sub or "temperature" in sub or "one_time_charge" in sub):
-                if "target_temperature" in sub or "temperature" in sub:
+            if sub in ("dhw/target_temperature", "dhw/temperature", "dhw/one_time_charge"):
+                if sub in ("dhw/target_temperature", "dhw/temperature"):
                     temp = float(value)
                     logger.info(f"Setting DHW target temperature to {temp}°C")
                     if hasattr(device, "setDomesticHotWaterTemperature"):
@@ -777,7 +778,30 @@ class VitoconnectDaemon:
                 except Exception:
                     pass
 
-                # Infer action if not specified
+                # A DHW hysteresis feature has three distinct actions. The property
+                # alone is NOT a Viessmann command; do not infer setTargetTemperature.
+                hysteresis_feature = "heating.dhw.temperature.hysteresis"
+                hysteresis_actions = {
+                    "value": "setHysteresis",
+                    "switchOnValue": "setHysteresisSwitchOnValue",
+                    "switchOffValue": "setHysteresisSwitchOffValue",
+                }
+                if not action and feat_name.startswith(hysteresis_feature + "."):
+                    prop_name = feat_name[len(hysteresis_feature) + 1:]
+                    action = hysteresis_actions.get(prop_name)
+                    if action:
+                        feat_name = hysteresis_feature
+
+                if feat_name == hysteresis_feature and not action:
+                    logger.warning(
+                        "Ambiguous DHW hysteresis command '%s': specify "
+                        "/setHysteresis, /setHysteresisSwitchOnValue or "
+                        "/setHysteresisSwitchOffValue in the MQTT topic.",
+                        subtopic,
+                    )
+                    return
+
+                # Infer action for other features if not specified
                 if not action:
                     if "schedule" in feat_name:
                         action = "setSchedule"
@@ -798,6 +822,19 @@ class VitoconnectDaemon:
                             payload_val = {"temperature": float(payload_val)}
                         except ValueError:
                             payload_val = {"temperature": payload_val}
+                elif action in (
+                    "setHysteresis",
+                    "setHysteresisSwitchOnValue",
+                    "setHysteresisSwitchOffValue",
+                ):
+                    # PyViCare expects the parameter "hysteresis" (Kelvin), not
+                    # "temperature". Accept a number or {"hysteresis": number}.
+                    raw_hysteresis = (
+                        payload_val.get("hysteresis")
+                        if isinstance(payload_val, dict)
+                        else payload_val
+                    )
+                    payload_val = {"hysteresis": float(raw_hysteresis)}
                 elif action == "setMode":
                     if not isinstance(payload_val, dict):
                         payload_val = {"mode": str(payload_val)}
@@ -1167,7 +1204,10 @@ class VitoconnectDaemon:
                     record(f"{dev_prefix}/errors/active", json.dumps(active_errors), "", "Aktive Fehlermeldungen")
 
                 # Heating Circuits
-                circuits = getattr(device, "circuits", [])
+                try:
+                    circuits = getattr(device, "circuits", [])
+                except PyViCareNotSupportedFeatureError:
+                    circuits = []
                 for c_idx, circuit in enumerate(circuits):
                     c_prefix = f"{dev_prefix}/circuit_{c_idx}"
                     c_set_prefix = f"{set_prefix}/circuit_{c_idx}"
@@ -1362,18 +1402,60 @@ class VitoconnectDaemon:
                                     prop_slug = p_key.replace(".", "/")
                                     f_topic = f"{dev_prefix}/features/{feat_slug}/{prop_slug}"
                                     f_set = f"{set_prefix}/features/{feat_slug}" if is_writable else None
-                                    
-                                    # Record with feature name as description and command constraints
+                                    prop_writable = is_writable
+                                    prop_command = cmd_name
+                                    prop_allowed = allowed_val_info
+
+                                    # A feature can have several properties but different
+                                    # API actions per property. For DHW hysteresis, do not
+                                    # mark switchOffValue writable just because e.g.
+                                    # setHysteresisSwitchOnValue is executable.
+                                    if f_name == "heating.dhw.temperature.hysteresis":
+                                        hysteresis_actions = {
+                                            "value": "setHysteresis",
+                                            "switchOnValue": "setHysteresisSwitchOnValue",
+                                            "switchOffValue": "setHysteresisSwitchOffValue",
+                                        }
+                                        desired_command = hysteresis_actions.get(p_key)
+                                        command_meta = (commands.get(desired_command)
+                                                        if isinstance(commands, dict) and desired_command else None)
+                                        prop_writable = (
+                                            isinstance(command_meta, dict)
+                                            and command_meta.get("isExecutable") is True
+                                        )
+                                        prop_command = desired_command if prop_writable else None
+                                        f_set = (
+                                            f"{set_prefix}/features/{feat_slug}/{desired_command}"
+                                            if prop_writable else None
+                                        )
+                                        prop_allowed = None
+                                        if prop_writable:
+                                            constraints = (
+                                                command_meta.get("params", {})
+                                                .get("hysteresis", {})
+                                                .get("constraints", {})
+                                            )
+                                            if isinstance(constraints, dict):
+                                                if "min" in constraints and "max" in constraints:
+                                                    step = constraints.get("stepping")
+                                                    step_str = f" (Schritt {step})" if step is not None else ""
+                                                    unit_str = f" {constraints.get('unit', 'K')}"
+                                                    prop_allowed = (
+                                                        f"{constraints['min']} - {constraints['max']}"
+                                                        f"{unit_str}{step_str}"
+                                                    )
+
+                                    # Record with the appropriate command for this property
                                     desc_label = f"{f_name}.{p_key}"
                                     record(
                                         f_topic,
                                         val,
                                         unit=unit,
                                         desc=desc_label,
-                                        writable=is_writable,
+                                        writable=prop_writable,
                                         set_topic=f_set,
-                                        allowed_values=allowed_val_info,
-                                        command_name=cmd_name,
+                                        allowed_values=prop_allowed,
+                                        command_name=prop_command,
                                     )
 
                     except Exception as ex:
