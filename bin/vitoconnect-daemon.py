@@ -16,6 +16,7 @@ import stat
 import tempfile
 import signal
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, timedelta
 from PyViCare.PyViCareUtils import PyViCareNotSupportedFeatureError
@@ -282,7 +283,11 @@ class VitoconnectDaemon:
         self.force_poll = False
         self.base_topic = "vitoconnect"
         self.poll_interval = 120
-        self.heartbeat_interval = 1800  # 30 min
+        self.heartbeat_interval = 1800  # 30 min: republish unchanged Viessmann values
+        # Dedicated daemon heartbeat: independent of Viessmann API calls/polling.
+        self.daemon_heartbeat_interval = 60  # seconds
+        self._daemon_heartbeat_stop = threading.Event()
+        self._daemon_heartbeat_thread = None
         self.current_loglevel = None
         self.rate_limit_until = 0
         self.consecutive_invalid_data = 0
@@ -787,6 +792,13 @@ class VitoconnectDaemon:
         else:
             logger.info("MQTT connecting without authentication (anonymous)")
 
+        # Broker sends this retained offline state if the connection ends
+        # without an MQTT DISCONNECT (crash, lost network, killed process).
+        # Must be configured BEFORE connect().
+        self.mqtt_client.will_set(
+            f"{self.base_topic}/status", payload="offline", qos=1, retain=True
+        )
+
         self.mqtt_client.on_connect = self._on_mqtt_connect
         self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
         self.mqtt_client.on_message = self._on_mqtt_message
@@ -810,7 +822,10 @@ class VitoconnectDaemon:
             client.subscribe(f"{self.base_topic}/get/config/poll_interval")  # legacy
             client.subscribe(f"{self.base_topic}/get/quota/poll_interval")
             logger.info(f"Subscribed to command topics: {set_topic} and poll interval get")
-            self.publish(f"{self.base_topic}/status", "online", retain=True, force=True)
+            # Publish retained online status at QoS 1; match the Last Will topic.
+            self._publish_daemon_status(client, "online")
+            # Immediate heartbeat on every successful MQTT (re)connect.
+            self.publish_daemon_heartbeat(force=True)
             self.publish_poll_interval_status(force=True)
             # Clear retained values from previous versions so old effective
             # interval topics do not persist in the broker or Loxone MQTT tree.
@@ -836,6 +851,60 @@ class VitoconnectDaemon:
                     client.disconnect()
                 except Exception:
                     pass
+
+    def _publish_daemon_status(self, client, status: str, wait: bool = False):
+        """Publish retained daemon connection status (QoS 1 for reliable shutdown)."""
+        topic = f"{self.base_topic}/status"
+        try:
+            info = client.publish(topic, status, qos=1, retain=True)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.warning("MQTT status publish returned rc=%s", info.rc)
+                return
+            self.last_published[topic] = status
+            if wait:
+                # Graceful shutdown must deliver offline before loop_stop().
+                info.wait_for_publish(timeout=3)
+        except Exception as exc:
+            logger.warning("Could not publish MQTT daemon status %s: %s", status, exc)
+
+    def publish_daemon_heartbeat(self, force: bool = False):
+        """Publish a changing Unix timestamp independently of the Viessmann API."""
+        client = self.mqtt_client
+        if client is None:
+            return
+        try:
+            if not force and not client.is_connected():
+                return
+            self.publish(
+                f"{self.base_topic}/daemon/heartbeat",
+                int(time.time()), retain=True, force=True,
+            )
+        except Exception as exc:
+            logger.warning("Daemon heartbeat publish failed: %s", exc)
+
+    def _daemon_heartbeat_worker(self):
+        """Keep reporting daemon liveness even when an API request is slow."""
+        while not self._daemon_heartbeat_stop.wait(self.daemon_heartbeat_interval):
+            self.publish_daemon_heartbeat()
+
+    def start_daemon_heartbeat(self):
+        """Start at most one background heartbeat worker."""
+        if self._daemon_heartbeat_thread and self._daemon_heartbeat_thread.is_alive():
+            return
+        self._daemon_heartbeat_stop.clear()
+        self._daemon_heartbeat_thread = threading.Thread(
+            target=self._daemon_heartbeat_worker,
+            name="vitoconnect-daemon-heartbeat",
+            daemon=True,
+        )
+        self._daemon_heartbeat_thread.start()
+        logger.info("MQTT daemon heartbeat enabled (every %ss)", self.daemon_heartbeat_interval)
+
+    def stop_daemon_heartbeat(self):
+        """Stop heartbeat before publishing the final offline state."""
+        self._daemon_heartbeat_stop.set()
+        if self._daemon_heartbeat_thread and self._daemon_heartbeat_thread.is_alive():
+            self._daemon_heartbeat_thread.join(timeout=3)
 
     def _on_mqtt_disconnect(self, client, userdata, flags_or_rc, rc=None, properties=None):
         actual_rc = rc if rc is not None else flags_or_rc
@@ -2011,6 +2080,8 @@ class VitoconnectDaemon:
             if not self.init_vicare():
                 logger.warning("Initial Viessmann authentication failed. Will retry in main loop.")
 
+        # Start independently of authentication and successful API polling.
+        self.start_daemon_heartbeat()
         self.update_stats_file()
         last_poll_time = 0
         last_config_check = 0
@@ -2095,11 +2166,14 @@ class VitoconnectDaemon:
             time.sleep(1)
 
         logger.info("Vitoconnect daemon terminating.")
+        self.stop_daemon_heartbeat()
         self.quota.save(force=True)
         if self.mqtt_client:
-            self.publish(f"{self.base_topic}/status", "offline", retain=True, force=True)
-            self.mqtt_client.loop_stop()
+            # Graceful shutdown: publish offline before stopping the MQTT loop.
+            # Unexpected disconnects are handled by the broker's Last Will.
+            self._publish_daemon_status(self.mqtt_client, "offline", wait=True)
             self.mqtt_client.disconnect()
+            self.mqtt_client.loop_stop()
 
         if PID_FILE.exists():
             try:
